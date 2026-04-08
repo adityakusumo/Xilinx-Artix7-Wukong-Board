@@ -1,0 +1,389 @@
+from migen import *
+from migen.genlib.resetsync import AsyncResetSynchronizer
+
+from litex.gen import *
+from litex.soc.cores.clock import *
+from litex.soc.integration.soc_core import *
+from litex.soc.integration.builder import *
+from litex.soc.cores.video import (
+    VideoS7HDMIPHY,
+    VideoTimingGenerator,
+    ColorBarsPattern,
+    video_data_layout,
+    video_timings,
+)
+from litex.soc.cores.led import LedChaser
+from litex.soc.interconnect import stream
+
+from litex.build.parser import LiteXArgumentParser
+
+from litex_boards.platforms import qmtech_wukong
+
+from litedram.modules import MT41K128M16
+from litedram.phy import s7ddrphy
+
+from liteeth.phy import LiteEthPHYGMII
+
+kB = 1024
+mB = 1024 * kB
+
+sys_freq = 100e6
+
+
+# CRG ----------------------------------------------------------------------------------------------
+class _CRG(LiteXModule):
+    def __init__(self, platform, speed_grade, sys_clk_freq, with_video_pll=False, pix_clk=25.175e6):
+        self.rst          = Signal()
+        self.cd_sys       = ClockDomain()
+        self.cd_sys4x     = ClockDomain()
+        self.cd_sys4x_dqs = ClockDomain()
+        self.cd_idelay    = ClockDomain()
+        self.cd_clk100    = ClockDomain()
+        self.cd_hdmi      = ClockDomain()
+        self.cd_hdmi5x    = ClockDomain()
+
+        # Clk/Rst.
+        clk50 = platform.request("clk50")
+        rst_n = platform.request("cpu_reset")
+
+        # Main PLL.
+        self.pll = pll = S7MMCM(speedgrade=speed_grade)
+        self.comb += pll.reset.eq(~rst_n | self.rst)
+        pll.register_clkin(clk50, 50e6)
+        pll.create_clkout(self.cd_sys,       sys_clk_freq)
+        pll.create_clkout(self.cd_sys4x,     4*sys_clk_freq)
+        pll.create_clkout(self.cd_sys4x_dqs, 4*sys_clk_freq, phase=90)
+
+        # IDelay PLL.
+        self.pll_idelay = pll_idelay = S7PLL(speedgrade=speed_grade)
+        self.comb += pll_idelay.reset.eq(~rst_n | self.rst)
+        pll_idelay.register_clkin(clk50, 50e6)
+        pll_idelay.create_clkout(self.cd_idelay, 200e6)
+        pll_idelay.create_clkout(self.cd_clk100, 100e6)
+
+        # IDelayCtrl.
+        self.idelayctrl = S7IDELAYCTRL(self.cd_idelay)
+
+        # Video PLL.
+        if with_video_pll:
+            self.video_pll = video_pll = S7MMCM(speedgrade=speed_grade)
+            self.comb += video_pll.reset.eq(~rst_n | self.rst)
+            video_pll.register_clkin(clk50, 50e6)
+            video_pll.create_clkout(self.cd_hdmi,   pix_clk)
+            video_pll.create_clkout(self.cd_hdmi5x, 5*pix_clk)
+
+
+# ColorBarFiller -----------------------------------------------------------------------------------
+#
+# Writes colorbar pixels into DDR3 framebuffer via a native DMA write port.
+#
+# Approach: pure counter-based colorbar, no VideoTimingGenerator needed.
+# The horizontal pixel index determines which color band to paint.
+# 8 equal bands: White, Yellow, Cyan, Green, Magenta, Red, Blue, Black
+#
+# Pipeline (cd_sys):
+#
+#   x/y pixel counters
+#          │  x determines color band
+#          ▼
+#   color mux  →  32-bit word: 0x00RRGGBB
+#          │
+#          ▼
+#   FSM: WRITE_CMD → WRITE_DATA → next pixel → loop
+#          │
+#   LiteDRAM native write port  →  DDR3
+#
+# Writes one full frame then loops forever (static image).
+# Runs at sys_clk (100MHz) — much faster than pixel clock, always ahead of reader.
+# ---------------------------------------------------------------------------
+class ColorBarFiller(LiteXModule):
+    def __init__(self, dma_port, fb_base, h_active, v_active):
+
+        # fb_base is a byte address.
+        # Native port data_width=32 => 4 bytes/word => word_addr = byte_addr >> 2
+        fb_base_word  = fb_base >> 2
+        total_pixels  = h_active * v_active
+
+        # Pixel counters
+        x           = Signal(max=h_active)
+        y           = Signal(max=v_active)
+        pixel_addr  = Signal(32, reset=fb_base_word)
+
+        # 8-band SMPTE colorbar: fixed pixel boundaries per band
+        # Computed at elaboration time (pure Python), assigned as constants.
+        band = Signal(3)
+        b = h_active // 8
+        self.comb += [
+            If(x < 1*b,   band.eq(0)).
+            Elif(x < 2*b, band.eq(1)).
+            Elif(x < 3*b, band.eq(2)).
+            Elif(x < 4*b, band.eq(3)).
+            Elif(x < 5*b, band.eq(4)).
+            Elif(x < 6*b, band.eq(5)).
+            Elif(x < 7*b, band.eq(6)).
+            Else(          band.eq(7))
+        ]
+
+        # Color lookup: White Yellow Cyan Green Magenta Red Blue Black
+        pixel_r = Signal(8)
+        pixel_g = Signal(8)
+        pixel_b = Signal(8)
+        self.comb += [
+            Case(band, {
+                0: [pixel_r.eq(0xFF), pixel_g.eq(0xFF), pixel_b.eq(0xFF)],  # White
+                1: [pixel_r.eq(0xFF), pixel_g.eq(0xFF), pixel_b.eq(0x00)],  # Yellow
+                2: [pixel_r.eq(0x00), pixel_g.eq(0xFF), pixel_b.eq(0xFF)],  # Cyan
+                3: [pixel_r.eq(0x00), pixel_g.eq(0xFF), pixel_b.eq(0x00)],  # Green
+                4: [pixel_r.eq(0xFF), pixel_g.eq(0x00), pixel_b.eq(0xFF)],  # Magenta
+                5: [pixel_r.eq(0xFF), pixel_g.eq(0x00), pixel_b.eq(0x00)],  # Red
+                6: [pixel_r.eq(0x00), pixel_g.eq(0x00), pixel_b.eq(0xFF)],  # Blue
+                7: [pixel_r.eq(0x00), pixel_g.eq(0x00), pixel_b.eq(0x00)],  # Black
+            })
+        ]
+
+        # Latch pixel data for write states
+        wr_data = Signal(32)
+
+        self.submodules.fsm = fsm = FSM(reset_state="WRITE_CMD")
+
+        # Issue write command
+        fsm.act("WRITE_CMD",
+            dma_port.cmd.valid.eq(1),
+            dma_port.cmd.we.eq(1),
+            dma_port.cmd.addr.eq(pixel_addr),
+            If(dma_port.cmd.ready,
+                NextValue(wr_data, Cat(pixel_b, pixel_g, pixel_r, 0)),
+                NextState("WRITE_DATA"),
+            )
+        )
+
+        # Send pixel data
+        fsm.act("WRITE_DATA",
+            dma_port.wdata.valid.eq(1),
+            dma_port.wdata.data.eq(wr_data),
+            dma_port.wdata.we.eq(0xF),
+            If(dma_port.wdata.ready,
+                # Advance pixel address
+                NextValue(pixel_addr, pixel_addr + 1),
+                # Advance x counter
+                If(x == (h_active - 1),
+                    NextValue(x, 0),
+                    # Advance y counter
+                    If(y == (v_active - 1),
+                        # Full frame done — reset and loop
+                        NextValue(y, 0),
+                        NextValue(pixel_addr, fb_base_word),
+                    ).Else(
+                        NextValue(y, y + 1),
+                    )
+                ).Else(
+                    NextValue(x, x + 1),
+                ),
+                NextState("WRITE_CMD"),
+            )
+        )
+
+
+# BaseSoC ------------------------------------------------------------------------------------------
+
+class BaseSoC(SoCCore):
+    def __init__(self, sys_clk_freq=sys_freq, revision=3, speedgrade=-2,
+        with_ethernet             = False,
+        with_etherbone            = False,
+        eth_ip                    = "192.168.1.50",
+        remote_ip                 = None,
+        eth_dynamic_ip            = False,
+        with_led_chaser           = True,
+        with_video_terminal       = False,
+        with_video_framebuffer    = False,
+        with_video_colorbars      = False,
+        with_colorbar_framebuffer = False,   # colorbar → DDR3 FB → HDMI
+        video_timing              = "640x480@60Hz",
+        **kwargs):
+
+        platform = qmtech_wukong.Platform(revision=revision, speedgrade=speedgrade)
+
+        # CRG --------------------------------------------------------------------------------------
+        with_video_pll = (
+            with_video_terminal or
+            with_video_framebuffer or
+            with_video_colorbars or
+            with_colorbar_framebuffer
+        )
+        self.crg = _CRG(platform, speedgrade, sys_clk_freq,
+            with_video_pll = with_video_pll,
+            pix_clk        = video_timings[video_timing]["pix_clk"]
+        )
+
+        # SoCCore ----------------------------------------------------------------------------------
+        SoCCore.__init__(self, platform, sys_clk_freq,
+            ident=f"LiteX SoC on QMTECH Wukong Board V{revision}", **kwargs)
+
+        # DDR3 SDRAM -------------------------------------------------------------------------------
+        if not self.integrated_main_ram_size:
+            self.ddrphy = s7ddrphy.A7DDRPHY(platform.request("ddram"),
+                memtype      = "DDR3",
+                nphases      = 4,
+                sys_clk_freq = sys_clk_freq)
+            self.add_sdram("sdram",
+                phy           = self.ddrphy,
+                module        = MT41K128M16(sys_clk_freq, "1:4"),
+                l2_cache_size = kwargs.get("l2_size", 8192),
+                size          = 32*mB,   # limit to 32MB; framebuffer lives after this
+            )
+
+        # Ethernet / Etherbone ---------------------------------------------------------------------
+        if with_ethernet or with_etherbone:
+            self.ethphy = LiteEthPHYGMII(
+                clock_pads = self.platform.request("eth_clocks"),
+                pads       = self.platform.request("eth"))
+            if with_etherbone:
+                self.add_etherbone(phy=self.ethphy, ip_address=eth_ip, with_ethmac=with_ethernet)
+            if with_ethernet:
+                self.add_ethernet(phy=self.ethphy, nrxslots=2, dynamic_ip=eth_dynamic_ip,
+                    local_ip=eth_ip, remote_ip=remote_ip)
+
+        # Leds -------------------------------------------------------------------------------------
+        if with_led_chaser:
+            self.leds = LedChaser(
+                pads         = platform.request_all("user_led"),
+                sys_clk_freq = sys_clk_freq)
+
+        # Video ------------------------------------------------------------------------------------
+        if with_video_terminal or with_video_framebuffer or with_video_colorbars or with_colorbar_framebuffer:
+            self.videophy = VideoS7HDMIPHY(platform.request("hdmi_out"), clock_domain="hdmi")
+
+            if with_video_terminal:
+                self.add_video_terminal(phy=self.videophy, timings=video_timing, clock_domain="hdmi")
+
+            elif with_video_framebuffer:
+                # Stock LiteX framebuffer — CPU writes pixels, HDMI reads back
+                self.add_video_framebuffer(phy=self.videophy, timings=video_timing, clock_domain="hdmi")
+
+            elif with_video_colorbars:
+                # Direct colorbar → HDMI (no DDR3 involved)
+                self.vtg = ClockDomainsRenamer("hdmi")(
+                    VideoTimingGenerator(default_video_timings=video_timing))
+                self.colorbars = ClockDomainsRenamer("hdmi")(ColorBarsPattern())
+                self.comb += [
+                    self.colorbars.enable.eq(1),
+                    self.vtg.source.connect(self.colorbars.vtg_sink),
+                    self.colorbars.source.connect(self.videophy.sink),
+                ]
+
+            elif with_colorbar_framebuffer:
+                # ----------------------------------------------------------------
+                # Colorbar → DDR3 Framebuffer → HDMI
+                #
+                #   ColorBarFiller (cd_sys)
+                #       writes 32-bit pixels into DDR3 via DMA write port
+                #                  │
+                #                DDR3
+                #                  │
+                #   VideoFrameBuffer (cd_hdmi)
+                #       reads pixels back via DMA read port
+                #       streams them to VideoS7HDMIPHY → HDMI out
+                #
+                # ----------------------------------------------------------------
+
+                t        = video_timings[video_timing]
+                h_active = t["h_active"]
+                v_active = t["v_active"]
+
+                # Step 1 — VideoFrameBuffer: DDR3 read → HDMI pixel stream.
+                self.add_video_framebuffer(
+                    phy          = self.videophy,
+                    timings      = video_timing,
+                    clock_domain = "hdmi",
+                )
+                # Point the DMA reader to our framebuffer region (0x42000000).
+                # _base is a CSRStorage; setting its storage reset value fixes
+                # the power-on address before any CPU intervention.
+                self.video_framebuffer.dma._base.storage.reset = 0x42000000
+
+                # Step 2 — ColorBarFiller: colorbar pixels → DDR3 write.
+                # LiteX VideoFrameBuffer default base = start of main_ram (0x40000000).
+                # The framebuffer DMA reader starts from this address, so our
+                # writer must use the same value.
+                # Place framebuffer after the 32MB main RAM region.
+                # main_ram base = 0x40000000, size = 32MB = 0x02000000
+                # => framebuffer base = 0x40000000 + 0x02000000 = 0x42000000
+                FB_BASE = 0x42000000
+                print(f"[ColorBarFiller] FB_BASE = 0x{FB_BASE:08x}, "
+                      f"pixels = {h_active}x{v_active} = {h_active*v_active}")
+
+                dma_port = self.sdram.crossbar.get_port(
+                    mode       = "write",
+                    data_width = 32,
+                )
+                self.cbfiller = ColorBarFiller(
+                    dma_port = dma_port,
+                    fb_base  = FB_BASE,
+                    h_active = h_active,
+                    v_active = v_active,
+                )
+
+
+# Build --------------------------------------------------------------------------------------------
+
+def main():
+    parser = LiteXArgumentParser(platform=qmtech_wukong.Platform,
+        description="LiteX SoC on QMTECH Wukong Board.")
+    parser.add_target_argument("--sys-clk-freq",  default=sys_freq,        type=float, help="System clock frequency.")
+    parser.add_target_argument("--revision",       default=3,                           help="Board version (1, 2 or 3).")
+    parser.add_target_argument("--speedgrade",     default=-2,              type=int,   help="FPGA speedgrade (-1 or -2).")
+    ethopts = parser.target_group.add_mutually_exclusive_group()
+    ethopts.add_argument("--with-ethernet",  action="store_true", help="Enable Ethernet support.")
+    ethopts.add_argument("--with-etherbone", action="store_true", help="Enable Etherbone support.")
+    parser.add_target_argument("--eth-ip",         default="192.168.1.50",  help="Ethernet/Etherbone IP address.")
+    parser.add_target_argument("--eth-dynamic-ip", action="store_true",     help="Enable dynamic Ethernet IP assignment.")
+    parser.add_target_argument("--remote-ip",      default="192.168.1.100", help="Remote IP address of TFTP server.")
+    sdopts = parser.target_group.add_mutually_exclusive_group()
+    sdopts.add_argument("--with-spi-sdcard", action="store_true", help="Enable SPI-mode SDCard support.")
+    sdopts.add_argument("--with-sdcard",     action="store_true", help="Enable SDCard support.")
+
+    viopts = parser.target_group.add_mutually_exclusive_group()
+    viopts.add_argument("--with-video-terminal",       action="store_true", help="Enable Video Terminal (HDMI).")
+    viopts.add_argument("--with-video-framebuffer",    action="store_true", help="Enable Video Framebuffer (HDMI).")
+    viopts.add_argument("--with-video-colorbars",      action="store_true", help="Enable direct Colorbar → HDMI.")
+    viopts.add_argument("--with-colorbar-framebuffer", action="store_true", help="Enable Colorbar → DDR3 FB → HDMI.")
+
+    parser.add_target_argument("--video-timing", default="640x480@60Hz",
+        help="Video timing (e.g. 640x480@60Hz, 1280x720@60Hz).")
+    args = parser.parse_args()
+
+    soc = BaseSoC(
+        sys_clk_freq              = args.sys_clk_freq,
+        revision                  = int(args.revision),
+        speedgrade                = args.speedgrade,
+        with_ethernet             = args.with_ethernet,
+        with_etherbone            = args.with_etherbone,
+        eth_ip                    = args.eth_ip,
+        eth_dynamic_ip            = args.eth_dynamic_ip,
+        remote_ip                 = args.remote_ip,
+        with_video_terminal       = args.with_video_terminal,
+        with_video_framebuffer    = args.with_video_framebuffer,
+        with_video_colorbars      = args.with_video_colorbars,
+        with_colorbar_framebuffer = args.with_colorbar_framebuffer,
+        video_timing              = args.video_timing,
+        **parser.soc_argdict
+    )
+
+    if args.with_spi_sdcard:
+        soc.platform.add_extension(qmtech_wukong._sdcard_pmod_io)
+        soc.add_spi_sdcard()
+    if args.with_sdcard:
+        if int(args.revision) == 1:
+            soc.platform.add_extension(qmtech_wukong._sdcard_pmod_io)
+        soc.add_sdcard()
+
+    builder = Builder(soc, **parser.builder_argdict)
+    if args.build:
+        builder.build(**parser.toolchain_argdict)
+
+    if args.load:
+        prog = soc.platform.create_programmer()
+        prog.load_bitstream(builder.get_bitstream_filename(mode="sram"))
+
+if __name__ == "__main__":
+    main()
